@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/trevorphillipscoding/puffsy-sdk/puffsy"
@@ -96,3 +98,120 @@ func thousands(n int64) string {
 	}
 	return sign + s
 }
+
+// perPage is how many reposts the Moderation Page lists at a time.
+const perPage = 25
+
+// moderation lists the messages on the starboard, newest repost first, a
+// page at a time, each with a button to remove it. Its before parameter,
+// a repost's ID, starts the list after that repost.
+func moderation(v *puffsy.PageView) ([]puffsy.Block, error) {
+	query := puffsy.ByInt("listed").AtLeast(1).Descending().Limit(perPage + 1)
+	before, err := strconv.ParseInt(v.Params["before"], 10, 64)
+	older := err == nil && before > 0 // untrusted: anything else starts at the newest
+	if older {
+		query = query.LessThan(before)
+	}
+	found, err := v.Collection("messages").Query(query)
+	if err != nil {
+		return nil, err
+	}
+	if len(found) == 0 {
+		text := "Nothing is on the starboard."
+		if older {
+			text = "Nothing older is on the starboard."
+		}
+		return []puffsy.Block{puffsy.Paragraph(puffsy.Text(text))}, nil
+	}
+	more := len(found) > perPage
+	found = found[:min(len(found), perPage)]
+
+	var rows []puffsy.TableRow
+	for _, doc := range found {
+		channel, _ := doc.Int("channel")
+		author := puffsy.TextCell("")
+		if id, ok := doc.Member("author"); ok {
+			author = puffsy.MemberCell(id)
+		}
+		sent := puffsy.TextCell("")
+		if at, ok := doc.Int("at"); ok {
+			sent = puffsy.TimeCell(time.Unix(at, 0).UTC())
+		}
+		rows = append(rows, puffsy.Row(
+			puffsy.LinkCell(preview(doc), puffsy.ToURL(jumpURL(v.ServerID, doc))),
+			author,
+			puffsy.ChannelCell(puffsy.ID(channel)),
+			puffsy.NumberCell(count(doc)),
+			sent,
+			puffsy.ButtonCell(puffsy.DestructiveButton("Remove from starboard", "remove",
+				"Delete its repost? starboard won't post this message again.", map[string]string{"id": doc.ID})),
+		))
+	}
+	blocks := []puffsy.Block{puffsy.Table([]string{"Message", "Author", "Channel", "Stars", "Sent", "Remove"}, rows...)}
+	if more {
+		last, _ := found[len(found)-1].Int("listed")
+		next := puffsy.ToPage("moderation", map[string]string{"before": strconv.FormatInt(last, 10)})
+		blocks = append(blocks, puffsy.Paragraph(puffsy.Linked("Older reposts", next)))
+	}
+	return blocks, nil
+}
+
+// previewLength is the most characters of a message's text the
+// Moderation Page shows.
+const previewLength = 100
+
+// preview is the start of the message's text on one line, or "(no text)"
+// when starboard couldn't read it.
+func preview(doc *puffsy.Document) string {
+	text, _ := doc.String("text")
+	words := []rune(strings.Join(strings.Fields(text), " "))
+	switch {
+	case len(words) == 0:
+		return "(no text)"
+	case len(words) > previewLength:
+		return string(words[:previewLength-1]) + "…"
+	}
+	return string(words)
+}
+
+// moderate removes a message from the starboard: it deletes the repost,
+// and starboard never posts the message again. Its stars still count.
+func moderate(s *puffsy.PageSubmit) (puffsy.Submitted, error) {
+	if s.Action != "remove" {
+		return puffsy.Submitted{}, errors.New("unknown action " + s.Action)
+	}
+	// The id is untrusted: it must be a message starboard reposted.
+	id, err := strconv.ParseInt(s.Params["id"], 10, 64)
+	if err != nil || id <= 0 {
+		return puffsy.Problems(puffsy.FormProblem(notOnTheStarboard)), nil
+	}
+	messages := s.Collection("messages")
+	doc, err := messages.Get(strconv.FormatInt(id, 10))
+	if err != nil {
+		return puffsy.Submitted{}, err
+	}
+	if repost(doc) <= 0 {
+		return puffsy.Problems(puffsy.FormProblem(notOnTheStarboard)), nil
+	}
+	in, _ := doc.Int("repost_channel")
+	err = s.DeleteMessage(puffsy.ID(in), puffsy.ID(repost(doc)))
+	if err != nil && !puffsy.IsCode(err, puffsy.CodeNotOwnMessage) { // already deleted in Discord
+		return puffsy.Submitted{}, err
+	}
+	// A star may have changed the message meanwhile, so keep its count.
+	_, err = messages.Update(doc.ID, func(d *puffsy.Document) error {
+		if d.Revision == 0 {
+			return errDeleted // the message itself was deleted meanwhile
+		}
+		gone(d)
+		return nil
+	})
+	if err != nil && err != errDeleted {
+		return puffsy.Submitted{}, err
+	}
+	return puffsy.Done("Removed from the starboard."), nil
+}
+
+var errDeleted = errors.New("deleted")
+
+const notOnTheStarboard = "That message isn't on the starboard any more."

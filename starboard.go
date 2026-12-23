@@ -65,8 +65,11 @@ var Module = &puffsy.Module{
 			// unstarred_at, when the message was sent, is set only while
 			// it has no stars and no repost, so the clear-up finds just
 			// those.
+			// listed, the repost's ID, is set while the repost is on the
+			// starboard, so the Moderation Page finds just those, newest
+			// first.
 			Name:         "messages",
-			Indexes:      []puffsy.Index{{Field: "unstarred_at", Type: puffsy.IntField}},
+			Indexes:      []puffsy.Index{{Field: "unstarred_at", Type: puffsy.IntField}, {Field: "listed", Type: puffsy.IntField}},
 			MemberFields: []string{"author"},
 		},
 		{
@@ -101,6 +104,7 @@ var Module = &puffsy.Module{
 	},
 	Pages: []puffsy.Page{
 		{Name: "leaderboard", Title: "Leaderboard", Handler: leaderboard},
+		{Name: "moderation", Title: "Moderation", Handler: moderation, Submit: moderate},
 	},
 	OnBatch: step,
 }
@@ -365,6 +369,7 @@ func post(e *puffsy.Event, doc *puffsy.Document, channel puffsy.ID) error {
 		return err
 	}
 	doc.SetInt("repost", int64(id))
+	doc.SetInt("listed", int64(id))
 	doc.SetInt("repost_channel", int64(channel))
 	_, err = e.Collection("totals").Increment("all", "reposts", 1)
 	return err
@@ -378,13 +383,21 @@ func refresh(e *puffsy.Event, doc *puffsy.Document) error {
 	if id <= 0 {
 		return nil
 	}
+	doc.SetInt("listed", id) // for reposts made before the Moderation Page
 	in, _ := doc.Int("repost_channel")
 	err := e.EditMessage(puffsy.ID(in), puffsy.ID(id), render(e.ServerID, doc))
 	if puffsy.IsCode(err, puffsy.CodeNotOwnMessage) {
-		doc.SetInt("repost", -1)
+		gone(doc)
 		return nil
 	}
 	return err
+}
+
+// gone marks the message's repost as deleted, so starboard doesn't post it
+// again, and takes it off the Moderation Page.
+func gone(doc *puffsy.Document) {
+	doc.SetInt("repost", -1)
+	doc.Unset("listed")
 }
 
 // render is the repost: the count, and an embed with the message's text,
@@ -392,8 +405,7 @@ func refresh(e *puffsy.Event, doc *puffsy.Document) error {
 // starboard couldn't read is reposted without it.
 func render(server puffsy.ID, doc *puffsy.Document) puffsy.Message {
 	channel, _ := doc.Int("channel")
-	link := "https://discord.com/channels/" + server.String() + "/" + puffsy.ID(channel).String() + "/" + doc.ID
-	source := "<#" + puffsy.ID(channel).String() + "> · [Jump to the message](" + link + ")"
+	source := "<#" + puffsy.ID(channel).String() + "> · [Jump to the message](" + jumpURL(server, doc) + ")"
 	if author, ok := doc.Member("author"); ok {
 		source = puffsy.Mention(author) + " in " + source
 	}
@@ -412,6 +424,12 @@ func render(server puffsy.ID, doc *puffsy.Document) puffsy.Message {
 		Content: starEmoji + " **" + strconv.FormatInt(count(doc), 10) + "**",
 		Embeds:  []puffsy.Embed{embed},
 	}
+}
+
+// jumpURL is the link to the message in Discord.
+func jumpURL(server puffsy.ID, doc *puffsy.Document) string {
+	channel, _ := doc.Int("channel")
+	return "https://discord.com/channels/" + server.String() + "/" + puffsy.ID(channel).String() + "/" + doc.ID
 }
 
 // clearUp starts the batch that forgets messages sent more than keepFor
