@@ -104,7 +104,7 @@ var Module = &puffsy.Module{
 	},
 	Pages: []puffsy.Page{
 		{Name: "leaderboard", Title: "Leaderboard", Handler: leaderboard},
-		{Name: "moderation", Title: "Moderation", Handler: moderation, Submit: moderate},
+		{Name: "moderation", Title: "Moderation", Handler: moderation, Submit: removeFromStarboard},
 	},
 	OnBatch: step,
 }
@@ -252,7 +252,7 @@ func starred(e *puffsy.Event, r *puffsy.ReactionAdd) error {
 			return err
 		}
 	}
-	if err := given(e, mark, 1); err != nil {
+	if err := countGiven(e, mark, 1); err != nil {
 		return err
 	}
 	doc.SetInt("stars", count(doc)+1)
@@ -287,7 +287,7 @@ func unstarred(e *puffsy.Event, r *puffsy.ReactionRemove) error {
 	if err := uncredit(e, mark); err != nil {
 		return err
 	}
-	if err := given(e, mark, -1); err != nil {
+	if err := countGiven(e, mark, -1); err != nil {
 		return err
 	}
 	messages := e.Collection("messages")
@@ -325,10 +325,10 @@ func uncredit(c collections, mark *puffsy.Document) error {
 	return credit(c, author, -1)
 }
 
-// given adds by to the stars given on the day of a star's mark, and to
+// countGiven adds by to the stars given on the day of a star's mark, and to
 // the stars ever given. A star counted before the leaderboard has no day,
 // and counts in neither.
-func given(c collections, mark *puffsy.Document, by int64) error {
+func countGiven(c collections, mark *puffsy.Document, by int64) error {
 	day, ok := mark.Int("day")
 	if !ok {
 		return nil
@@ -387,15 +387,15 @@ func refresh(e *puffsy.Event, doc *puffsy.Document) error {
 	in, _ := doc.Int("repost_channel")
 	err := e.EditMessage(puffsy.ID(in), puffsy.ID(id), render(e.ServerID, doc))
 	if puffsy.IsCode(err, puffsy.CodeNotOwnMessage) {
-		gone(doc)
+		markRepostGone(doc)
 		return nil
 	}
 	return err
 }
 
-// gone marks the message's repost as deleted, so starboard doesn't post it
-// again, and takes it off the Moderation Page.
-func gone(doc *puffsy.Document) {
+// markRepostGone marks the message's repost as deleted, so starboard
+// doesn't post it again, and takes it off the Moderation Page.
+func markRepostGone(doc *puffsy.Document) {
 	doc.SetInt("repost", -1)
 	doc.Unset("listed")
 }
