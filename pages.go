@@ -74,15 +74,15 @@ func leaderboard(v *puffsy.PageView) ([]puffsy.Block, error) {
 }
 
 // weekStat is the stars given in the last 7 days, against the 7 before.
-func weekStat(now, last int64) puffsy.Block {
+func weekStat(thisWeek, lastWeek int64) puffsy.Block {
 	change, direction := "Same as the week before", puffsy.Flat
 	switch {
-	case now > last:
-		change, direction = "+"+thousands(now-last)+" on the week before", puffsy.Up
-	case now < last:
-		change, direction = "−"+thousands(last-now)+" on the week before", puffsy.Down
+	case thisWeek > lastWeek:
+		change, direction = "+"+thousands(thisWeek-lastWeek)+" on the week before", puffsy.Up
+	case thisWeek < lastWeek:
+		change, direction = "−"+thousands(lastWeek-thisWeek)+" on the week before", puffsy.Down
 	}
-	return puffsy.StatWithChange("Stars this week", thousands(now), change, direction)
+	return puffsy.StatWithChange("Stars this week", thousands(thisWeek), change, direction)
 }
 
 // thousands formats n with a comma between each group of three digits,
@@ -174,9 +174,10 @@ func preview(doc *puffsy.Document) string {
 	return string(words)
 }
 
-// moderate removes a message from the starboard: it deletes the repost,
-// and starboard never posts the message again. Its stars still count.
-func moderate(s *puffsy.PageSubmit) (puffsy.Submitted, error) {
+// removeFromStarboard answers the Moderation Page's Remove button: it
+// deletes the message's repost, and starboard never posts the message
+// again. Its stars still count.
+func removeFromStarboard(s *puffsy.PageSubmit) (puffsy.Submitted, error) {
 	if s.Action != "remove" {
 		return puffsy.Submitted{}, errors.New("unknown action " + s.Action)
 	}
@@ -203,10 +204,10 @@ func moderate(s *puffsy.PageSubmit) (puffsy.Submitted, error) {
 		if d.Revision == 0 {
 			return errDeleted // the message itself was deleted meanwhile
 		}
-		gone(d)
+		markRepostGone(d)
 		return nil
 	})
-	if err != nil && err != errDeleted {
+	if err != nil && !errors.Is(err, errDeleted) {
 		return puffsy.Submitted{}, err
 	}
 	return puffsy.Done("Removed from the starboard."), nil
