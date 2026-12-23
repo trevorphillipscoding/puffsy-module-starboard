@@ -1,11 +1,14 @@
 package main
 
 import (
+	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/trevorphillipscoding/puffsy-sdk/contract"
 	"github.com/trevorphillipscoding/puffsy-sdk/puffsy"
 	"github.com/trevorphillipscoding/puffsy-sdk/sdktest"
 )
@@ -455,5 +458,435 @@ func TestTheManifestAsksToSeeAndReadMessagesAndToSendMessages(t *testing.T) {
 	}
 	if m.Command != nil {
 		t.Errorf("command = %+v, want none", m.Command)
+	}
+}
+
+// starFrom delivers member's ⭐ on message id, sent by author.
+func starFrom(t *testing.T, h *sdktest.Host, id, member, author puffsy.ID) {
+	t.Helper()
+	r := h.DeliverReactionAdd(puffsy.ReactionAdd{ChannelID: lounge, MessageID: id, MemberID: member, Emoji: "⭐", MessageAuthorID: author})
+	if r.Err != nil {
+		t.Fatalf("star from %d: %v", member, r.Err)
+	}
+}
+
+// openPage opens a Page as a Server Admin, failing the test if it can't be
+// shown.
+func openPage(t *testing.T, h *sdktest.Host, page string, args ...sdktest.Arg) []puffsy.Block {
+	t.Helper()
+	p := h.OpenPage(page, append([]sdktest.Arg{sdktest.AsViewer(7)}, args...)...)
+	if p.Err != nil {
+		t.Fatalf("opening %s: %v", page, p.Err)
+	}
+	return p.Blocks
+}
+
+// tableIn is the first table among blocks, failing the test if there's none.
+func tableIn(t *testing.T, blocks []puffsy.Block) *puffsy.TableBlock {
+	t.Helper()
+	for _, b := range blocks {
+		if b.Table != nil {
+			return b.Table
+		}
+	}
+	t.Fatalf("no table in %+v", blocks)
+	return nil
+}
+
+func TestTheLeaderboardRanksMembersByTheStarsTheirMessagesGot(t *testing.T) {
+	h := starboard(t)
+	const grace, linus puffsy.ID = 43, 44
+	starFrom(t, h, 901, 1, grace)
+	starFrom(t, h, 901, 2, grace)
+	starFrom(t, h, 902, 1, ada)
+	starFrom(t, h, 903, 3, grace) // another of grace's messages
+	starFrom(t, h, 904, 1, linus)
+	starFrom(t, h, 904, 2, linus)
+
+	table := tableIn(t, openPage(t, h, "leaderboard"))
+
+	type ranked struct {
+		member puffsy.ID
+		stars  int64
+	}
+	var got []ranked
+	for _, row := range table.Rows {
+		member, stars := row.Cells[1], row.Cells[2]
+		got = append(got, ranked{puffsy.ID(member.ID), stars.Number})
+	}
+	want := []ranked{{grace, 3}, {linus, 2}, {ada, 1}}
+	if !slices.Equal(got, want) {
+		t.Errorf("leaderboard is %v, want %v", got, want)
+	}
+}
+
+// leaders is the leaderboard's members and their stars, in order.
+func leaders(t *testing.T, h *sdktest.Host) map[puffsy.ID]int64 {
+	t.Helper()
+	got := map[puffsy.ID]int64{}
+	if p := h.OpenPage("leaderboard"); p.Err != nil {
+		t.Fatal(p.Err)
+	} else {
+		for _, b := range p.Blocks {
+			if b.Table != nil {
+				for _, row := range b.Table.Rows {
+					got[puffsy.ID(row.Cells[1].ID)] = row.Cells[2].Number
+				}
+			}
+		}
+	}
+	return got
+}
+
+func TestTakingAStarOffTakesItOffTheLeaderboard(t *testing.T) {
+	h := starboard(t)
+	starFrom(t, h, 901, 1, ada)
+	starFrom(t, h, 901, 2, ada)
+	unstar(h, 901, 2)
+	unstar(h, 901, 2) // delivered twice
+
+	if got := leaders(t, h); !maps.Equal(got, map[puffsy.ID]int64{ada: 1}) {
+		t.Errorf("leaderboard is %v, want ada with 1", got)
+	}
+	unstar(h, 901, 1)
+	if got := leaders(t, h); len(got) != 0 {
+		t.Errorf("leaderboard is %v, want nobody", got)
+	}
+}
+
+func TestAStarFromBeforeTheLeaderboardDoesntComeOffIt(t *testing.T) {
+	h := starboard(t)
+	// A star counted by an earlier Release of starboard, which credited
+	// nobody.
+	old := puffsy.NewDocument("901:1")
+	old.SetInt("message", 901)
+	old.SetMember("member", 1)
+	if err := h.Collection("stars").Put(old); err != nil {
+		t.Fatal(err)
+	}
+	starFrom(t, h, 901, 2, ada)
+
+	unstar(h, 901, 1)
+
+	if got := leaders(t, h); !maps.Equal(got, map[puffsy.ID]int64{ada: 1}) {
+		t.Errorf("leaderboard is %v, want ada with the 1 star the leaderboard counted", got)
+	}
+}
+
+func TestDeletingAMessageTakesItsStarsOffTheLeaderboard(t *testing.T) {
+	h := starboard(t)
+	says(t, h, 901, "kept")
+	says(t, h, 902, "deleted")
+	stars(t, h, 901, 1)
+	stars(t, h, 902, 4)
+
+	h.DeliverMessageDelete(puffsy.MessageDelete{ChannelID: lounge, MessageID: 902})
+	h.TimePasses(0)
+
+	if got := leaders(t, h); !maps.Equal(got, map[puffsy.ID]int64{ada: 1}) {
+		t.Errorf("leaderboard is %v, want ada with only the kept message's star", got)
+	}
+}
+
+func TestTheLeaderboardShowsStatsAndAChartOfStarsEachDay(t *testing.T) {
+	h := starboard(t)
+	day := 24 * time.Hour
+	today := h.Now().UTC().Truncate(day).Add(8 * day)
+	starFrom(t, h, message, 1, ada) // 8 days ago
+	h.TimePasses(7 * day)
+	starFrom(t, h, message, 2, ada) // yesterday
+	starFrom(t, h, message, 3, ada) // reaches the threshold: reposted
+	h.TimePasses(day)
+	starFrom(t, h, message, 4, ada) // today
+	starFrom(t, h, message, 5, ada)
+	starFrom(t, h, message, 6, ada)
+	unstar(h, message, 6)
+
+	blocks := openPage(t, h, "leaderboard")
+
+	var stats []puffsy.StatBlock
+	var chart *puffsy.ChartBlock
+	for _, b := range blocks {
+		if b.Stat != nil {
+			stats = append(stats, *b.Stat)
+		}
+		if b.Chart != nil {
+			chart = b.Chart
+		}
+	}
+	wantStats := []puffsy.StatBlock{
+		{Label: "Stars given", Value: "5"},
+		{Label: "Stars this week", Value: "4", Change: "+3 on the week before", Direction: puffsy.Up},
+		{Label: "Messages reposted", Value: "1"},
+	}
+	if !slices.Equal(stats, wantStats) {
+		t.Errorf("stats are %+v, want %+v", stats, wantStats)
+	}
+
+	if chart == nil || chart.Kind != puffsy.ChartBar {
+		t.Fatalf("chart is %+v, want a bar chart", chart)
+	}
+	if len(chart.Times) != 14 || len(chart.Series) != 1 {
+		t.Fatalf("chart has %d days and %d series, want the last 14 days of one", len(chart.Times), len(chart.Series))
+	}
+	for i, at := range chart.Times {
+		// Each day at noon UTC, so it reads as its own date anywhere.
+		if want := today.Add(time.Duration(i-13)*day + 12*time.Hour); !at.Equal(want) {
+			t.Errorf("chart's day %d is %v, want %v", i, at, want)
+		}
+	}
+	want := make([]int64, 14)
+	want[13-8], want[13-1], want[13] = 1, 2, 2
+	if got := chart.Series[0].Values; !slices.Equal(got, want) {
+		t.Errorf("stars each day are %v, want %v", got, want)
+	}
+}
+
+func TestStatsSayHowThisWeekComparesWithTheLast(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		last, now int
+		change    string
+		direction puffsy.Direction
+	}{
+		{"fewer", 3, 1, "−2 on the week before", puffsy.Down},
+		{"the same", 2, 2, "Same as the week before", puffsy.Flat},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := starboard(t)
+			m := puffsy.ID(1)
+			for range c.last {
+				starFrom(t, h, message, m, ada)
+				m++
+			}
+			h.TimePasses(7 * 24 * time.Hour)
+			for range c.now {
+				starFrom(t, h, message, m, ada)
+				m++
+			}
+
+			for _, b := range openPage(t, h, "leaderboard") {
+				if s := b.Stat; s != nil && s.Label == "Stars this week" {
+					if s.Change != c.change || s.Direction != c.direction {
+						t.Errorf("change is %q %v, want %q %v", s.Change, s.Direction, c.change, c.direction)
+					}
+					return
+				}
+			}
+			t.Fatal("no stat for this week")
+		})
+	}
+}
+
+func TestAnEmptyLeaderboardSaysSo(t *testing.T) {
+	h := sdktest.New(t, Module) // not even set up
+
+	blocks := openPage(t, h, "leaderboard")
+
+	for _, b := range blocks {
+		if b.Table != nil {
+			t.Errorf("got table %+v, want none", b.Table)
+		}
+	}
+	last := blocks[len(blocks)-1].Text
+	if last == nil || last.Spans[0].Text != "Nobody's messages have stars yet." {
+		t.Errorf("last block is %+v, want it to say there are no stars yet", blocks[len(blocks)-1])
+	}
+}
+
+// reposted has ada's message id, with text, reach the threshold.
+func reposted(t *testing.T, h *sdktest.Host, id puffsy.ID, text string) {
+	t.Helper()
+	says(t, h, id, text)
+	if r := stars(t, h, id, 3); len(r.Messages) != 1 {
+		t.Fatalf("got %+v, want a repost", r)
+	}
+}
+
+func TestModerationListsWhatsOnTheStarboardNewestFirst(t *testing.T) {
+	h := starboard(t)
+	reposted(t, h, 901, "first")
+	says(t, h, 902, "not starred enough")
+	stars(t, h, 902, 2)
+	reposted(t, h, 903, "")
+	star(h, 903, 4)
+
+	table := tableIn(t, openPage(t, h, "moderation"))
+
+	if want := []string{"Message", "Author", "Channel", "Stars", "Sent", "Remove"}; !slices.Equal(table.Columns, want) {
+		t.Errorf("columns are %q, want %q", table.Columns, want)
+	}
+	if len(table.Rows) != 2 {
+		t.Fatalf("rows are %+v, want the 2 reposted messages", table.Rows)
+	}
+	for i, want := range []struct {
+		id    puffsy.ID
+		text  string
+		stars int64
+	}{{903, "(no text)", 4}, {901, "first", 3}} {
+		c := table.Rows[i].Cells
+		if c[0].Text != want.text || c[0].Link == nil || c[0].Link.URL != jumpLink(want.id) {
+			t.Errorf("row %d's message is %+v, want %q linking to it", i, c[0], want.text)
+		}
+		if puffsy.ID(c[1].ID) != ada || puffsy.ID(c[2].ID) != lounge || c[3].Number != want.stars || !c[4].Time.Equal(sentAt) {
+			t.Errorf("row %d is %+v, want ada in the lounge with %d stars", i, c, want.stars)
+		}
+		b := c[5].Button
+		if b == nil || b.Label != "Remove from starboard" || !b.Destructive || b.Action != "remove" ||
+			len(b.Params) != 1 || b.Params[0] != (puffsy.PageParam{Key: "id", Value: want.id.String()}) {
+			t.Errorf("row %d's button is %+v, want a destructive Remove from starboard for it", i, b)
+		}
+	}
+}
+
+// listed is the messages the Moderation Page's table names, in order, and
+// the parameters of its link to older reposts, if any.
+func listed(t *testing.T, blocks []puffsy.Block) ([]string, map[string]string) {
+	t.Helper()
+	var texts []string
+	var next map[string]string
+	for _, b := range blocks {
+		if b.Table != nil {
+			for _, row := range b.Table.Rows {
+				texts = append(texts, row.Cells[0].Text)
+			}
+		}
+		if b.Text != nil && b.Text.Spans[0].Link != nil {
+			l := b.Text.Spans[0].Link
+			if l.Page != "moderation" {
+				t.Fatalf("link %+v, want one to older reposts", l)
+			}
+			next = map[string]string{}
+			for _, p := range l.Params {
+				next[p.Key] = p.Value
+			}
+		}
+	}
+	return texts, next
+}
+
+func TestModerationListsTwentyFiveAtATime(t *testing.T) {
+	h := starboard(t)
+	var want []string
+	for i := range 30 {
+		text := "post " + strconv.Itoa(i)
+		reposted(t, h, message+puffsy.ID(i), text)
+		want = slices.Insert(want, 0, text) // newest first
+	}
+
+	first, next := listed(t, openPage(t, h, "moderation"))
+	if !slices.Equal(first, want[:25]) || next == nil {
+		t.Fatalf("first page is %q with link %v, want %q and a link to older ones", first, next, want[:25])
+	}
+	rest, end := listed(t, openPage(t, h, "moderation", sdktest.WithParams(next)))
+	if !slices.Equal(rest, want[25:]) || end != nil {
+		t.Errorf("second page is %q with link %v, want %q and no link", rest, end, want[25:])
+	}
+}
+
+func TestModerationShowsTheStartOfALongMessageOnOneLine(t *testing.T) {
+	h := starboard(t)
+	long := strings.Repeat("a", 60) + "\n\n" + strings.Repeat("é", 60)
+	reposted(t, h, message, long)
+
+	got, _ := listed(t, openPage(t, h, "moderation"))
+
+	if want := strings.Repeat("a", 60) + " " + strings.Repeat("é", 38) + "…"; len(got) != 1 || got[0] != want {
+		t.Errorf("listed %q, want %q", got, want)
+	}
+}
+
+func TestModerationSaysWhenNothingIsOnTheStarboard(t *testing.T) {
+	h := starboard(t)
+
+	for params, want := range map[string]string{"": "Nothing is on the starboard.", "12": "Nothing older is on the starboard.", "x": "Nothing is on the starboard."} {
+		blocks := openPage(t, h, "moderation", sdktest.WithParams(map[string]string{"before": params}))
+		if len(blocks) != 1 || blocks[0].Text == nil || blocks[0].Text.Spans[0].Text != want {
+			t.Errorf("before=%q: blocks %+v, want %q", params, blocks, want)
+		}
+	}
+}
+
+// remove presses Remove from starboard on message id's row.
+func remove(h *sdktest.Host, id puffsy.ID) sdktest.SubmitResult {
+	return h.SubmitPage("moderation", "remove", nil, sdktest.AsViewer(7), sdktest.WithButtonParams(map[string]string{"id": id.String()}))
+}
+
+func TestRemovingFromTheStarboardDeletesTheRepostForGood(t *testing.T) {
+	h := starboard(t)
+	reposted(t, h, 901, "kept")      // repost 1
+	reposted(t, h, 902, "unwelcome") // repost 2
+
+	s := remove(h, 902)
+
+	if s.Err != nil || len(s.Problems) != 0 || s.Done == nil {
+		t.Fatalf("got %+v, want it done", s)
+	}
+	if d := s.Done; d.Message != "Removed from the starboard." || d.Page != "" || d.Params != nil {
+		t.Errorf("done is %+v, want the same Page with a message", *s.Done)
+	}
+	if len(s.Deletes) != 1 || s.Deletes[0] != (sdktest.Delete{ChannelID: board, MessageID: 2}) {
+		t.Errorf("deleted %+v, want the repost", s.Deletes)
+	}
+	if got, _ := listed(t, openPage(t, h, "moderation")); !slices.Equal(got, []string{"kept"}) {
+		t.Errorf("moderation lists %q, want only the kept one", got)
+	}
+	// More stars, or an edit, don't bring it back.
+	if r := star(h, 902, 4); len(r.Messages) != 0 || len(r.Edits) != 0 {
+		t.Errorf("star after removal: got %+v, want nothing posted or edited", r)
+	}
+	h.DeliverMessageEdit(puffsy.MessageEdit{ChannelID: lounge, MessageID: 902, AuthorID: ada, Username: "ada", SentAt: sentAt, Content: "edited"})
+	// Its stars still count for its author.
+	if got := leaders(t, h); !maps.Equal(got, map[puffsy.ID]int64{ada: 7}) {
+		t.Errorf("leaderboard is %v, want ada still with all 7 stars", got)
+	}
+}
+
+func TestRemovingARepostAModeratorAlreadyDeletedTakesItOffTheList(t *testing.T) {
+	h := starboard(t)
+	// A repost a moderator has since deleted in Discord, which starboard
+	// hasn't noticed: it's no longer puffsy's message.
+	doc := puffsy.NewDocument("901")
+	doc.SetInt("channel", int64(lounge))
+	doc.SetInt("stars", 3)
+	doc.SetInt("repost", 77)
+	doc.SetInt("listed", 77)
+	doc.SetInt("repost_channel", int64(board))
+	if err := h.Collection("messages").Put(doc); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := listed(t, openPage(t, h, "moderation")); len(got) != 1 {
+		t.Fatalf("moderation lists %q, want the repost", got)
+	}
+
+	s := remove(h, 901)
+
+	if s.Err != nil || s.Done == nil {
+		t.Fatalf("got %+v, want it done", s)
+	}
+	if got, _ := listed(t, openPage(t, h, "moderation")); len(got) != 0 {
+		t.Errorf("moderation lists %q, want nothing", got)
+	}
+}
+
+func TestTheRepostLinksToNoPage(t *testing.T) {
+	h := starboard(t)
+	says(t, h, message, "hello")
+
+	r := stars(t, h, message, 3)
+	if len(r.Messages) != 1 || len(r.Messages[0].Components()) != 0 {
+		t.Fatalf("repost is %+v, want one without buttons", r.Messages)
+	}
+	if r := star(h, message, 4); len(r.Edits) != 1 || len(r.Edits[0].Components()) != 0 {
+		t.Fatalf("edit is %+v, want one without buttons", r.Edits)
+	}
+}
+
+func TestTheManifestHasTheLeaderboardAndModerationPages(t *testing.T) {
+	h := sdktest.New(t, Module)
+
+	want := []contract.Page{{Name: "leaderboard", Title: "Leaderboard"}, {Name: "moderation", Title: "Moderation"}}
+	if got := h.Manifest().Pages; !slices.Equal(got, want) {
+		t.Errorf("pages = %+v, want %+v", got, want)
 	}
 }

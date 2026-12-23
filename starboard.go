@@ -65,8 +65,11 @@ var Module = &puffsy.Module{
 			// unstarred_at, when the message was sent, is set only while
 			// it has no stars and no repost, so the clear-up finds just
 			// those.
+			// listed, the repost's ID, is set while the repost is on the
+			// starboard, so the Moderation Page finds just those, newest
+			// first.
 			Name:         "messages",
-			Indexes:      []puffsy.Index{{Field: "unstarred_at", Type: puffsy.IntField}},
+			Indexes:      []puffsy.Index{{Field: "unstarred_at", Type: puffsy.IntField}, {Field: "listed", Type: puffsy.IntField}},
 			MemberFields: []string{"author"},
 		},
 		{
@@ -75,11 +78,33 @@ var Module = &puffsy.Module{
 			// counts once.
 			Name:         "stars",
 			Indexes:      []puffsy.Index{{Field: "message", Type: puffsy.IntField}},
+			MemberFields: []string{"member", "author"},
+		},
+		{
+			// One document per member whose messages got stars, keyed by
+			// the member's ID, with how many they have now.
+			Name:         "members",
+			Indexes:      []puffsy.Index{{Field: "stars", Type: puffsy.IntField}},
 			MemberFields: []string{"member"},
+		},
+		{
+			// One document per day stars were given, keyed by the day's
+			// number since 1970 in UTC, with how many it has now.
+			Name:    "days",
+			Indexes: []puffsy.Index{{Field: "day", Type: puffsy.IntField}},
+		},
+		{
+			// One document, "all", with the stars ever given and the
+			// messages ever reposted.
+			Name: "totals",
 		},
 	},
 	Schedules: []puffsy.Schedule{
 		{Name: "clear-up", When: puffsy.Daily(puffsy.At(4, 0)), Handler: clearUp},
+	},
+	Pages: []puffsy.Page{
+		{Name: "leaderboard", Title: "Leaderboard", Handler: leaderboard},
+		{Name: "moderation", Title: "Moderation", Handler: moderation, Submit: moderate},
 	},
 	OnBatch: step,
 }
@@ -198,12 +223,6 @@ func starred(e *puffsy.Event, r *puffsy.ReactionAdd) error {
 	if err != nil || mark.Revision != 0 {
 		return err // already counted
 	}
-	mark.SetInt("message", int64(r.MessageID))
-	mark.SetMember("member", r.MemberID)
-	if err := stars.Put(mark); err != nil {
-		return err
-	}
-
 	messages := e.Collection("messages")
 	doc, err := messages.Get(r.MessageID.String())
 	if err != nil {
@@ -214,6 +233,27 @@ func starred(e *puffsy.Event, r *puffsy.ReactionAdd) error {
 		if r.MessageAuthorID != 0 {
 			doc.SetMember("author", r.MessageAuthorID)
 		}
+	}
+
+	mark.SetInt("message", int64(r.MessageID))
+	mark.SetMember("member", r.MemberID)
+	mark.SetInt("day", dayOf(e.Now()))
+	author, known := doc.Member("author")
+	if known {
+		// The mark says whom the star was credited to, so taking it off
+		// takes it from them, whatever starboard learns later.
+		mark.SetMember("author", author)
+	}
+	if err := stars.Put(mark); err != nil {
+		return err
+	}
+	if known {
+		if err := credit(e, author, 1); err != nil {
+			return err
+		}
+	}
+	if err := given(e, mark, 1); err != nil {
+		return err
 	}
 	doc.SetInt("stars", count(doc)+1)
 	doc.Unset("unstarred_at")
@@ -244,6 +284,12 @@ func unstarred(e *puffsy.Event, r *puffsy.ReactionRemove) error {
 	if err := stars.Delete(id); err != nil {
 		return err
 	}
+	if err := uncredit(e, mark); err != nil {
+		return err
+	}
+	if err := given(e, mark, -1); err != nil {
+		return err
+	}
 	messages := e.Collection("messages")
 	doc, err := messages.Get(r.MessageID.String())
 	if err != nil || doc.Revision == 0 {
@@ -261,6 +307,47 @@ func unstarred(e *puffsy.Event, r *puffsy.ReactionRemove) error {
 		return err
 	}
 	return messages.Put(doc)
+}
+
+// credit adds by to the stars member's messages have, for the leaderboard.
+func credit(c collections, member puffsy.ID, by int64) error {
+	_, err := c.Collection("members").Increment(member.String(), "stars", by, puffsy.WithMember("member", member))
+	return err
+}
+
+// uncredit takes a forgotten star's mark off the member it was credited
+// to. A star counted before the leaderboard credited nobody.
+func uncredit(c collections, mark *puffsy.Document) error {
+	author, ok := mark.Member("author")
+	if !ok {
+		return nil
+	}
+	return credit(c, author, -1)
+}
+
+// given adds by to the stars given on the day of a star's mark, and to
+// the stars ever given. A star counted before the leaderboard has no day,
+// and counts in neither.
+func given(c collections, mark *puffsy.Document, by int64) error {
+	day, ok := mark.Int("day")
+	if !ok {
+		return nil
+	}
+	if _, err := c.Collection("days").Increment(strconv.FormatInt(day, 10), "stars", by, puffsy.WithInt("day", day)); err != nil {
+		return err
+	}
+	_, err := c.Collection("totals").Increment("all", "stars", by)
+	return err
+}
+
+// dayOf is the number of the UTC day t falls on, counting from 1970.
+func dayOf(t time.Time) int64 { return t.Unix() / secondsADay }
+
+const secondsADay = 24 * 60 * 60
+
+// collections is any handler that reads and writes Collections.
+type collections interface {
+	Collection(name string) *puffsy.Documents
 }
 
 func count(doc *puffsy.Document) int64 {
@@ -282,8 +369,10 @@ func post(e *puffsy.Event, doc *puffsy.Document, channel puffsy.ID) error {
 		return err
 	}
 	doc.SetInt("repost", int64(id))
+	doc.SetInt("listed", int64(id))
 	doc.SetInt("repost_channel", int64(channel))
-	return nil
+	_, err = e.Collection("totals").Increment("all", "reposts", 1)
+	return err
 }
 
 // refresh edits the message's repost, if it has one, to show it as it is
@@ -294,13 +383,21 @@ func refresh(e *puffsy.Event, doc *puffsy.Document) error {
 	if id <= 0 {
 		return nil
 	}
+	doc.SetInt("listed", id) // for reposts made before the Moderation Page
 	in, _ := doc.Int("repost_channel")
 	err := e.EditMessage(puffsy.ID(in), puffsy.ID(id), render(e.ServerID, doc))
 	if puffsy.IsCode(err, puffsy.CodeNotOwnMessage) {
-		doc.SetInt("repost", -1)
+		gone(doc)
 		return nil
 	}
 	return err
+}
+
+// gone marks the message's repost as deleted, so starboard doesn't post it
+// again, and takes it off the Moderation Page.
+func gone(doc *puffsy.Document) {
+	doc.SetInt("repost", -1)
+	doc.Unset("listed")
 }
 
 // render is the repost: the count, and an embed with the message's text,
@@ -308,8 +405,7 @@ func refresh(e *puffsy.Event, doc *puffsy.Document) error {
 // starboard couldn't read is reposted without it.
 func render(server puffsy.ID, doc *puffsy.Document) puffsy.Message {
 	channel, _ := doc.Int("channel")
-	link := "https://discord.com/channels/" + server.String() + "/" + puffsy.ID(channel).String() + "/" + doc.ID
-	source := "<#" + puffsy.ID(channel).String() + "> · [Jump to the message](" + link + ")"
+	source := "<#" + puffsy.ID(channel).String() + "> · [Jump to the message](" + jumpURL(server, doc) + ")"
 	if author, ok := doc.Member("author"); ok {
 		source = puffsy.Mention(author) + " in " + source
 	}
@@ -328,6 +424,12 @@ func render(server puffsy.ID, doc *puffsy.Document) puffsy.Message {
 		Content: starEmoji + " **" + strconv.FormatInt(count(doc), 10) + "**",
 		Embeds:  []puffsy.Embed{embed},
 	}
+}
+
+// jumpURL is the link to the message in Discord.
+func jumpURL(server puffsy.ID, doc *puffsy.Document) string {
+	channel, _ := doc.Int("channel")
+	return "https://discord.com/channels/" + server.String() + "/" + puffsy.ID(channel).String() + "/" + doc.ID
 }
 
 // clearUp starts the batch that forgets messages sent more than keepFor
@@ -369,6 +471,11 @@ func step(b *puffsy.Batch) (string, bool, error) {
 	for _, doc := range found {
 		if err := docs.Delete(doc.ID); err != nil {
 			return "", false, err
+		}
+		if collection == "stars" {
+			if err := uncredit(b, doc); err != nil {
+				return "", false, err
+			}
 		}
 	}
 	return b.Cursor, len(found) < page, nil
